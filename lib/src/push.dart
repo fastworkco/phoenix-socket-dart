@@ -293,11 +293,6 @@ class Push {
       if (response.event == replyEvent) {
         trigger(PushResponse.fromMessage(response));
       }
-    } else if (response is PhoenixException) {
-      // Transport error — don't kill the push.
-      // Channel.triggerError will re-queue it for resend on reconnect.
-      _logger.finer(() => 'Transport error for push $ref, awaiting re-queue');
-      return;
     } else if (event != PhoenixChannelEvent.join) {
       cancelTimeout();
       _logger.finest(
