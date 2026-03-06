@@ -81,6 +81,9 @@ class PhoenixChannel {
   /// A list of push to be sent out once the channel is joined.
   final List<Push> pushBuffer = [];
 
+  /// Pushes that have been sent but not yet received a reply.
+  final List<Push> _pendingPushes = [];
+
   /// Stream of all messages coming through this channel from the backend.
   Stream<Message> get messages => _controller.stream.where(
         (message) => !message.event.isReply || message.event.isChannelReply,
@@ -138,9 +141,6 @@ class PhoenixChannel {
     }
     _state = PhoenixChannelState.closed;
 
-    for (final push in pushBuffer) {
-      push.cancelTimeout();
-    }
     for (final sub in _subscriptions) {
       sub.cancel();
     }
@@ -148,7 +148,25 @@ class PhoenixChannel {
     _joinPush.cancelTimeout();
 
     _controller.close();
+
+    // Complete any remaining waiters and pushes with error so callers don't hang
+    final channelClosedError = ChannelClosedError('Channel closed');
+    for (final waiter in _waiters.values) {
+      if (!waiter.isCompleted) {
+        waiter.completeError(channelClosedError);
+      }
+    }
     _waiters.clear();
+
+    for (final push in pushBuffer) {
+      push.failWithError(channelClosedError);
+    }
+    pushBuffer.clear();
+
+    for (final push in _pendingPushes) {
+      push.failWithError(channelClosedError);
+    }
+    _pendingPushes.clear();
     socket.removeChannel(this);
   }
 
@@ -169,10 +187,16 @@ class PhoenixChannel {
 
       _logger.warning('Got error on channel', error);
 
-      for (final waiter in _waiters.values) {
-        waiter.completeError(error);
-      }
+      // Clear waiters without completing them — pushes will be re-queued
       _waiters.clear();
+
+      // Re-queue in-flight pushes for resend after rejoin
+      for (final push in _pendingPushes) {
+        if (push.isCompleted) continue; // already errored, skip
+        push.reset();
+        pushBuffer.add(push);
+      }
+      _pendingPushes.clear();
 
       final prevState = _state;
       _state = PhoenixChannelState.errored;
@@ -279,6 +303,7 @@ class PhoenixChannel {
 
     if (canPush) {
       _logger.finest(() => 'Sending out push ${pushEvent.ref}');
+      _pendingPushes.add(pushEvent);
       pushEvent.send();
     } else {
       if (_state == PhoenixChannelState.closed ||
@@ -408,6 +433,7 @@ class PhoenixChannel {
         () => 'Notifying waiter for ${message.event}',
       );
       waiter.complete(message);
+      _pendingPushes.removeWhere((p) => p.replyEvent == message.event);
     } else {
       _logger.finer(() => 'No waiter to notify for ${message.event}');
     }

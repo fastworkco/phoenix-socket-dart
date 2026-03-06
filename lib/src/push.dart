@@ -123,6 +123,19 @@ class Push {
   /// Indicates whether the push has been sent.
   bool get sent => _sent;
 
+  /// Whether the push's response completer has already been completed.
+  bool get isCompleted => _responseCompleter.isCompleted;
+
+  /// Complete this push with an error, used when the channel is closed
+  /// while the push is still pending or buffered.
+  void failWithError(Object error) {
+    cancelTimeout();
+    if (!_responseCompleter.isCompleted) {
+      _responseCompleter.completeError(error);
+      clearReceivers();
+    }
+  }
+
   /// The unique identifier of the message used throughout its lifecycle.
   String get ref => _ref ??= _channel.socket.nextRef;
 
@@ -275,12 +288,18 @@ class Push {
   }
 
   void _receiveResponse(dynamic response) {
-    cancelTimeout();
     if (response is Message) {
+      cancelTimeout();
       if (response.event == replyEvent) {
         trigger(PushResponse.fromMessage(response));
       }
+    } else if (response is PhoenixException) {
+      // Transport error — don't kill the push.
+      // Channel.triggerError will re-queue it for resend on reconnect.
+      _logger.finer(() => 'Transport error for push $ref, awaiting re-queue');
+      return;
     } else if (event != PhoenixChannelEvent.join) {
+      cancelTimeout();
       _logger.finest(
           () => "Completing with error: ${_responseCompleter.hashCode}");
       if (!_responseCompleter.isCompleted) {
